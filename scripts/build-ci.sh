@@ -39,13 +39,32 @@ apt-get install -y -qq --no-install-recommends \
   fonts-dejavu-core
 
 # The image carries a kernel and its modules, so the build host needs a matching
-# kernel tree. Pick the newest available and pin it for the whole build.
+# kernel tree. The package name differs by distribution: Ubuntu ships
+# linux-image-generic, Debian ships linux-image-amd64. Try the running
+# distribution's name first, then the other, and fail with a clear message
+# rather than a package error if neither exists.
 step "installing a kernel to copy into the image"
-apt-get install -y -qq --no-install-recommends linux-image-amd64 kmod
+. /etc/os-release
+case "${ID:-}" in
+  ubuntu) KPKG=linux-image-generic ;;
+  debian) KPKG=linux-image-amd64 ;;
+  *)      KPKG=linux-image-generic ;;
+esac
+echo "distribution: ${ID:-unknown}, kernel package: $KPKG"
+
+if ! apt-get install -y -qq --no-install-recommends "$KPKG" kmod; then
+  echo "$KPKG was not available; trying linux-image-amd64" >&2
+  apt-get install -y -qq --no-install-recommends linux-image-amd64 kmod || {
+    echo "could not install any kernel package on this host" >&2
+    exit 1
+  }
+fi
+
 KVER="$(ls /lib/modules | sort -V | tail -1)"
 echo "kernel: $KVER"
 if [ ! -f "/boot/vmlinuz-$KVER" ]; then
   echo "no /boot/vmlinuz-$KVER after installing the kernel" >&2
+  ls -l /boot | head >&2
   exit 1
 fi
 

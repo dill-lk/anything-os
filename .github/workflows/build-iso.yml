@@ -1,0 +1,183 @@
+name: Build ISO
+
+# Builds both image variants and attaches them to a GitHub Release.
+#
+#   * every push to main builds both images and uploads them as workflow
+#     artefacts, so a broken build is visible without publishing anything
+#   * a tag beginning with "v" publishes a release and attaches the images
+#   * the release can also be triggered by hand from the Actions tab
+#
+# The two variants are built in separate jobs on purpose: if one fails, the
+# other still finishes and its artefact is uploaded, so the failure is visible
+# against the variant that caused it instead of hiding both. Publishing,
+# however, requires both to succeed - a release with only half its images would
+# look complete and would not be.
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: iso-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: ${{ matrix.variant }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: live
+            title: Anything OS — live desktop
+          - variant: installer
+            title: Anything OS — installer
+
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      # debootstrap needs root and a real kernel tree; the runner provides both.
+      - name: Report the build host
+        run: |
+          uname -a
+          df -h /
+          nproc
+          free -g | head -2
+
+      - name: Build the ${{ matrix.variant }} image
+        run: |
+          sudo -E ./scripts/build-ci.sh \
+            "${{ matrix.variant }}" \
+            "$RUNNER_TEMP/out/AnythingOS-${{ matrix.variant }}.iso"
+
+      - name: Show the result
+        run: |
+          ls -lh "$RUNNER_TEMP/out/"
+          cat "$RUNNER_TEMP/out/AnythingOS-${{ matrix.variant }}.iso.sha256"
+
+      - name: Upload the image as a build artefact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AnythingOS-${{ matrix.variant }}-iso
+          path: |
+            ${{ runner.temp }}/out/AnythingOS-${{ matrix.variant }}.iso
+            ${{ runner.temp }}/out/AnythingOS-${{ matrix.variant }}.iso.sha256
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    name: Publish the release
+    # Publishing only happens for a tag or a manual run. A pull request must never
+    # be able to attach files to a release.
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    needs: build
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Collect the built images
+        uses: actions/download-artifact@v4
+        with:
+          path: ${{ runner.temp }}/iso
+          pattern: AnythingOS-*-iso
+          merge-multiple: true
+
+      - name: List what will be published
+        run: ls -lh "$RUNNER_TEMP/iso/"
+
+      # The tag decides the release name; a manual run needs a version of its
+      # own, so it uses the run number and says so in the notes.
+      - name: Work out the release identity
+        id: id
+        run: |
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+            echo "name=Anything OS ${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=build-${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
+            echo "name=Anything OS development build ${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Write the release notes
+        run: |
+          cat > "$RUNNER_TEMP/notes.md" <<'EOF'
+          Anything OS images, built from the source in this repository.
+
+          | Variant | What it does |
+          | --- | --- |
+          | `AnythingOS-live.iso` | Boots to the desktop. Nothing is written to your disk. |
+          | `AnythingOS-installer.iso` | Boots to the installer. Requires an existing system to install. |
+
+          Both images are hybrid BIOS and UEFI, so the same file works on either
+          firmware. Each has a matching `.sha256` file; verify before writing.
+
+          ```sh
+          sha256sum -c AnythingOS-live.iso.sha256
+          ```
+
+          Write to a USB stick with `dd` or balenaEtcher:
+
+          ```sh
+          sudo dd if=AnythingOS-live.iso of=/dev/sdX bs=4M status=progress conv=fsync
+          ```
+
+          The images are built by CI from the commit named above. Kernel, initrd
+          and the compressed root filesystem are all present in the image; the
+          build verifies them before publishing.
+          EOF
+          cat "$RUNNER_TEMP/notes.md"
+
+      - name: Publish
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.id.outputs.tag }}
+          name: ${{ steps.id.outputs.name }}
+          body_path: ${{ runner.temp }}/notes.md
+          files: |
+            ${{ runner.temp }}/iso/AnythingOS-live.iso
+            ${{ runner.temp }}/iso/AnythingOS-live.iso.sha256
+            ${{ runner.temp }}/iso/AnythingOS-installer.iso
+            ${{ runner.temp }}/iso/AnythingOS-installer.iso.sha256
+          fail_on_unmatched_files: true
+          draft: false
+          prerelease: false
+
+  # A missing images page is a broken release as far as a user is concerned, so
+  # the run fails loudly if the assets are not actually attached.
+  verify-release:
+    name: Verify the release assets
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    needs: release
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Check the release has both images
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # The tag is derived exactly as the release job derived it, so this
+          # checks the release that was just published rather than guessing.
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            TAG="${GITHUB_REF_NAME}"
+          else
+            TAG="build-${GITHUB_RUN_NUMBER}"
+          fi
+          echo "checking release $TAG"
+          ASSETS="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')"
+          echo "$ASSETS"
+          for want in AnythingOS-live.iso AnythingOS-installer.iso \
+                      AnythingOS-live.iso.sha256 AnythingOS-installer.iso.sha256; do
+            echo "$ASSETS" | grep -qx "$want" || {
+              echo "release is missing $want" >&2; exit 1; }
+          done
+          echo "both images and their checksums are attached"

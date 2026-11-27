@@ -1,0 +1,136 @@
+#!/bin/sh
+# Anything OS — live init.
+#
+# Runs as PID 1 inside the initramfs. Its whole job:
+#   1. mount the kernel's virtual filesystems
+#   2. load the storage stack so the boot medium can be read at all
+#   3. find the squashfs that holds the real root
+#   4. mount it read-only and put a tmpfs overlay on top so the system is writable
+#   5. hand control to the real init on it
+#
+# If anything fails it drops to a shell and says why, rather than booting
+# halfway and appearing to hang -- a boot that fails silently is the worst
+# possible failure mode.
+set -u
+
+echo "=== Anything OS live init ==="
+
+mount -t proc proc /proc 2>/dev/null
+mount -t sysfs sys /sys 2>/dev/null
+mount -t devtmpfs dev /dev 2>/dev/null
+mkdir -p /dev/pts /dev/shm
+mount -t devpts devpts /dev/pts 2>/dev/null
+mount -t tmpfs tmpfs /dev/shm 2>/dev/null
+
+fail() {
+  echo ""
+  echo "!!! $1"
+  echo ""
+  echo "Dropping to a recovery shell."
+  exec /bin/sh
+}
+
+# --- modules ---------------------------------------------------------------
+# Debian's kernel ships the storage and filesystem drivers as modules, so they
+# have to be loaded here or there is no /dev/sr0 to read the disc from.
+#
+# BusyBox modprobe has no -S option: it always uses /lib/modules/$(uname -r).
+# Passing one made every load fail silently in an earlier build.
+KVER=$(cat /etc/kernel-version 2>/dev/null)
+RUNNING=$(uname -r)
+echo "initramfs for $KVER, running $RUNNING"
+[ "$KVER" = "$RUNNING" ] || echo "WARNING: kernel mismatch, module loads may fail"
+
+for m in scsi_mod libata ata_piix ahci sr_mod sd_mod cdrom loop isofs squashfs overlay; do
+  if /bin/modprobe "$m" 2>/dev/null; then
+    echo "loaded module: $m"
+  else
+    # Built-in modules also "fail" here; only warn if truly absent.
+    if ! grep -qw "$(echo "$m" | tr '_' '-')" /proc/modules 2>/dev/null &&
+       ! grep -q "^$m " /lib/modules/"$RUNNING"/modules.builtin 2>/dev/null; then
+      echo "warning: module $m did not load"
+    fi
+  fi
+done
+
+# Wait for a block device to actually appear rather than scanning too early.
+i=0
+while [ $i -lt 100 ]; do
+  if ls /dev/sr* /dev/sd* /dev/vd* >/dev/null 2>&1; then
+    break
+  fi
+  i=$((i + 1))
+  sleep 0.1
+done
+
+# --- find the medium -------------------------------------------------------
+echo "scanning for the live medium..."
+MED=
+mkdir -p /mnt/med
+for dev in /dev/sr0 /dev/sda /dev/sdb /dev/sdc /dev/vda /dev/vdb /dev/nvme0n1; do
+  [ -b "$dev" ] || continue
+  echo "  trying $dev"
+  if mount -t iso9660 -o ro "$dev" /mnt/med 2>/dev/null; then
+    if [ -f /mnt/med/anything/filesystem.squashfs ] || [ -f /mnt/med/live/filesystem.squashfs ]; then
+      MED="$dev"
+      echo "  found the live filesystem on $MED"
+      break
+    fi
+    umount /mnt/med 2>/dev/null
+  fi
+done
+
+[ -n "$MED" ] || fail "Could not find the Anything OS filesystem on any device."
+
+# A recovery boot stops here with the medium mounted, so it can be inspected
+# before anything is layered over it. The GRUB menu passes anything.recovery=1;
+# without this the entry would be indistinguishable from a normal boot.
+if grep -q 'anything.recovery=1' /proc/cmdline 2>/dev/null; then
+  echo "recovery requested: stopping before the overlay"
+  echo "the live medium is mounted at /mnt/med"
+  exec /bin/sh
+fi
+
+# --- assemble the root -----------------------------------------------------
+SQ=
+for candidate in /mnt/med/anything/filesystem.squashfs /mnt/med/live/filesystem.squashfs; do
+  [ -f "$candidate" ] && SQ="$candidate" && break
+done
+[ -n "$SQ" ] || fail "The live medium has no filesystem.squashfs."
+echo "squashfs: $SQ"
+
+mkdir -p /run/rootfs /run/overlay/upper /run/overlay/work
+mount -t squashfs -o ro "$SQ" /run/rootfs || fail "Could not mount the squashfs."
+echo "squashfs mounted read-only"
+
+# tmpfs large enough for a session; the browser cache is the main consumer.
+mount -t tmpfs -o size=2G,mode=0755 tmpfs /run/overlay/upper || fail "Could not create the overlay tmpfs."
+mkdir -p /run/overlay/upper/upper /run/overlay/upper/work
+
+mount -t overlay overlay \
+  -o lowerdir=/run/rootfs,upperdir=/run/overlay/upper/upper,workdir=/run/overlay/upper/work \
+  /run/rootfs || fail "Could not mount the writable overlay."
+echo "overlay mounted; the system is writable"
+
+# Hand the medium to the new root so the session and installer can see it.
+mkdir -p /run/rootfs/run/medium
+mount --move /mnt/med /run/rootfs/run/medium 2>/dev/null || true
+
+for fs in dev proc sys; do
+  mkdir -p "/run/rootfs/$fs"
+  mount --move "/$fs" "/run/rootfs/$fs" 2>/dev/null || true
+done
+
+echo "$MED" > /run/rootfs/run/anything-medium 2>/dev/null || true
+
+# An installer boot is a normal boot into the installer image. The marker is
+# already in the rootfs, so nothing extra is needed here beyond being explicit
+# in the log about which image this is. The entry exists so that a machine
+# booting the installer medium says so on the serial console, rather than
+# looking identical to a live desktop boot until the GUI appears.
+if grep -q 'anything.installer=1' /proc/cmdline 2>/dev/null; then
+  echo "installer boot requested"
+fi
+
+echo "switching to the real root"
+exec switch_root /run/rootfs /sbin/init

@@ -1,0 +1,7 @@
+build/
+test-results/
+__pycache__/
+*.pyc
+release/
+.freecode/
+.freecode-source-ready

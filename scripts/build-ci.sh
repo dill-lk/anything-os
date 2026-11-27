@@ -36,6 +36,7 @@ apt-get install -y -qq --no-install-recommends \
   busybox-static cpio rsync zstd \
   python3 gcc make pkg-config \
   libx11-dev libxft-dev libfontconfig1-dev libfreetype-dev \
+  libgl1-mesa-dev libglu1-mesa-dev libegl1-mesa-dev libglvnd-dev \
   fonts-dejavu-core
 
 # The image carries a kernel and its modules, so the build host needs a matching

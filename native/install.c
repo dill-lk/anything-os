@@ -354,7 +354,10 @@ static int fail(Installer *in, InsStep step, const char *what,
                 const char *detail) {
     in->page = INS_PAGE_FAILED;
     in->failed_step = step;
-    snprintf(in->error, sizeof in->error, "%s\n%s", what, detail ? detail : "");
+    /* detail comes from a captured tool log and can exceed the field. Clamp it
+     * explicitly so the failure reason - the first part - is never the part that
+     * gets dropped. */
+    snprintf(in->error, sizeof in->error, "%s\n%.400s", what, detail ? detail : "");
     in->status[0] = 0;
     in->running = 0;
     return 0;
@@ -438,7 +441,9 @@ int ins_run(Installer *in, const char *target_path) {
 
     /* unsquashfs reports file counts; -no-progress keeps its output parseable
      * and -f allows an overwrite of a re-run install. */
-    snprintf(in->status, sizeof in->status, "Unpacking %s...", g_payload);
+    /* Truncate the payload path deliberately: the field is a status line, and
+     * an over-long path must not silently become no message at all. */
+    snprintf(in->status, sizeof in->status, "Unpacking %.150s...", g_payload);
     {
         const char *argv[] = { "unsquashfs", "-f", "-d", g_target_root,
                                g_payload, NULL };

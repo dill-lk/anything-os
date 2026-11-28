@@ -209,3 +209,43 @@ void sh_installer_track(ShapeGroup *g, double x, double y, double w, double h) {
      * should be; the renderers clamp it, so asking for it is safe. */
     sh_add(g, x, y, w, h, h * 0.5);
 }
+
+/* ---------------------------------------------------------------- OS basics */
+
+void sh_calc_display(ShapeGroup *g, double x, double y, double w, double h) {
+    sh_clear(g);
+    /* Tight corners and no companion lens: the display is recessed into the
+     * device, and a recess does not merge with the face around it. */
+    sh_add(g, x, y, w, h, 15);
+}
+
+void sh_meter(ShapeGroup *g, double x, double y, double w, double h) {
+    sh_clear(g);
+    /* The track is the full width and a capsule, so the fill inside it reads
+     * as liquid in a channel. `h` is the track height; the fill is added by
+     * the painter at its measured fraction, because only it knows the value. */
+    sh_add(g, x, y, w, h, h * 0.5);
+}
+
+void sh_panel_rows(ShapeGroup *g, double x, double y, double w, double h,
+                   int rows, double gap) {
+    sh_clear(g);
+    if (rows < 1) rows = 1;
+    double rh = (h - gap * (rows - 1)) / rows;
+    int i;
+    for (i = 0; i < rows; i++)
+        sh_add(g, x, y + i * (rh + gap), w, rh, 10);
+}
+
+void sh_card(ShapeGroup *g, double x, double y, double w, double h,
+             double radius) {
+    sh_clear(g);
+    sh_add(g, x, y, w, h, radius);
+}
+
+void sh_calc_key(ShapeGroup *g, double x, double y, double w, double h) {
+    sh_clear(g);
+    double r = (w < h ? w : h) * 0.30;
+    if (r > 16) r = 16;
+    sh_add(g, x, y, w, h, r);
+}

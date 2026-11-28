@@ -126,4 +126,35 @@ void sh_installer_rows(ShapeGroup *g, double x, double y, double w, double h,
  * filled bar rather than as another glass slab. */
 void sh_installer_track(ShapeGroup *g, double x, double y, double w, double h);
 
+/* ------------------------------------------------------------- OS basics */
+
+/*
+ * Calculator display. One inset pane with tight corners and no merge: a screen
+ * is recessed into the device, so it must not fuse with the body around it.
+ */
+void sh_calc_display(ShapeGroup *g, double x, double y, double w, double h);
+
+/*
+ * System Monitor: a column of meters. Each meter is two fused lenses - a
+ * shallow track and a shorter fill sitting inside it - so the fill reads as
+ * liquid inside a channel rather than as a coloured rectangle painted on top.
+ */
+void sh_meter(ShapeGroup *g, double x, double y, double w, double h);
+
+/* A panel row, used for the process and disk lists. Separate lenses, spaced
+ * apart, for the same reason the installer's disk rows are separate: a list of
+ * rows that melted together stops looking like a list of choices. */
+void sh_panel_rows(ShapeGroup *g, double x, double y, double w, double h,
+                   int rows, double gap);
+
+/* A rounded card. The generic container the newer app interiors use, so a
+ * section can be a card without every caller inventing its radius. */
+void sh_card(ShapeGroup *g, double x, double y, double w, double h,
+             double radius);
+
+/* A key on the calculator. Radius is a fraction of the shorter side, and the
+ * caller insets it from its cell: the gap is what keeps the keys apart in the
+ * smooth minimum. */
+void sh_calc_key(ShapeGroup *g, double x, double y, double w, double h);
+
 #endif

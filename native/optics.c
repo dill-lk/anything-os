@@ -91,13 +91,20 @@ static double sd_group(double px, double py, const Lens *L, int n, double k) {
 
 static struct {
     int w, h;
+    int scale;              /* the downscale actually used to build it */
     unsigned char *px;      /* RGB, w*h*3 */
 } frost;
 
-#define FROST_SCALE 4
-
 static void frost_build(Canvas *c, double radius, int scale) {
     if (scale < 1) scale = 1;
+    /* The scale is stored, not assumed.
+     *
+     * frost_sample() used to divide by a hardcoded 4 while this function was
+     * told the scale to use by the user's blur_downscale - which defaults to
+     * 0.5, i.e. a scale of 2. Sampling a map built at 2x as though it were 4x
+     * reads the wrong block for every pixel, so the frosting looked weak and
+     * misplaced rather than blurred. */
+    frost.scale = scale;
     int fw = (c->w + scale - 1) / scale;
     int fh = (c->h + scale - 1) / scale;
     size_t n = (size_t)fw * fh * 3;
@@ -214,14 +221,16 @@ void glass_frame_release(void) {
     free(frost.px);
     frost.px = NULL;
     frost.w = frost.h = 0;
+    frost.scale = 1;
 }
 
 /* Bilinear sample of the frost map, in canvas pixel coordinates. */
 static void frost_sample(double x, double y, double out[3]) {
     out[0] = out[1] = out[2] = 0.0;
     if (!frost.px || frost.w < 2 || frost.h < 2) return;
-    double fx = x / FROST_SCALE - 0.5;
-    double fy = y / FROST_SCALE - 0.5;
+    int sc = frost.scale > 0 ? frost.scale : 1;
+    double fx = x / sc - 0.5;
+    double fy = y / sc - 0.5;
     int x0 = (int)floor(fx), y0 = (int)floor(fy);
     double tx = fx - x0, ty = fy - y0;
     int i, j;
@@ -340,6 +349,28 @@ void glass_lens_draw(Canvas *c, const Lens *lenses, int n,
             double nl = sqrt(N[0]*N[0] + N[1]*N[1] + N[2]*N[2]);
             if (nl > 1e-9) { N[0] /= nl; N[1] /= nl; N[2] /= nl; }
 
+            /* ------------------------------------------ anisotropic rim --
+             * A polished edge is not circular: the long edges are ground on
+             * a wheel and bend over a wider span than the short ones. The
+             * outward gradient already points along the dominant axis, so
+             * weighting the surface tilt by that component gives the long
+             * edge its wide, soft bend and leaves the corners tighter - the
+             * asymmetry that reads as Apple's material rather than as a
+             * bevelled rectangle. aniso = 1.0 leaves the bevel circular. */
+            {
+                const GlassParams *gpa = glass_params();
+                double ax = fabs(gx), ay = fabs(gy);
+                double along = ax > ay ? ax : ay;   /* 1 on an edge, ~0.7 in a corner */
+                double w = 1.0 - gpa->bevel_aniso * (1.0 - along);
+                double tilt = sin(edge_t * 1.5707963267948966) * w;
+                double flat = cos(edge_t * 1.5707963267948966);
+                N[0] = gx * tilt;
+                N[1] = gy * tilt;
+                N[2] = flat;
+                double nl2 = sqrt(N[0]*N[0] + N[1]*N[1] + N[2]*N[2]);
+                if (nl2 > 1e-9) { N[0] /= nl2; N[1] /= nl2; N[2] /= nl2; }
+            }
+
             /* ------------------------------------------- magnification --
              * The sample point is pulled toward the group's centre by a factor
              * that depends only on how far into the slab this pixel is: small
@@ -401,6 +432,34 @@ void glass_lens_draw(Canvas *c, const Lens *lenses, int n,
             for (ch = 0; ch < 3; ch++) {
                 double v = lum + (col[ch] - lum) * G_K_SATURATION;
                 col[ch] = v > 0.0 ? v : 0.0;
+            }
+
+            /* ------------------------------------------------ vibrancy --
+             * A system surface is not clear glass: it lifts the wallpaper
+             * behind it so text stays readable, while the colour still comes
+             * through. The lift is strongest in the flat centre and fades to
+             * nothing at the rim, so the bevel stays governed by refraction
+             * and the centre by legibility - which is exactly how Apple's
+             * material behaves: you can read a label over any wallpaper.
+             *
+             * Contrast is applied before the lift, around mid-grey, because a
+             * very bright backdrop would otherwise clip to white the moment
+             * it is brightened. */
+            {
+                const GlassParams *gpv = glass_params();
+                double cv_mid = 0.5;
+                for (ch = 0; ch < 3; ch++)
+                    col[ch] = cv_mid + (col[ch] - cv_mid) * gpv->contrast;
+                /* 1 in the middle of the body, 0 at the rim. */
+                double inside = 1.0 - edge_t;
+                inside = inside * inside * (3.0 - 2.0 * inside);
+                double lift = gpv->vibrancy * inside;
+                /* Push toward white by `lift`, keeping the hue. */
+                for (ch = 0; ch < 3; ch++) {
+                    double v = col[ch] + (1.0 - col[ch]) * lift * 0.85;
+                    col[ch] = v > 0.0 ? v : 0.0;
+                    if (col[ch] > 4.0) col[ch] = 4.0;
+                }
             }
 
             /* --- Beer-Lambert absorption by path length ---------------- */
@@ -487,6 +546,29 @@ void glass_lens_draw(Canvas *c, const Lens *lenses, int n,
                 col[0] += spec;
                 col[1] += spec;
                 col[2] += spec;
+            }
+
+            /* --- Inner shadow: the thickness of the slab ---------------
+             * Light entering the body is absorbed before it reaches the far
+             * inner face of the bevel, so the edge away from the key light
+             * carries a dark hairline. This is what makes the slab read as
+             * thick material rather than as a lit outline drawn on glass.
+             * It is confined to the bevel, so the flat centre is untouched. */
+            {
+                const GlassParams *gps = glass_params();
+                if (gps->inner_shadow > 0.0) {
+                    double L2x = -0.40, L2y = -0.55;
+                    double L2n = sqrt(L2x * L2x + L2y * L2y);
+                    L2x /= L2n; L2y /= L2n;
+                    double facing2 = (gx * L2x + gy * L2y) * 0.5 + 0.5;
+                    if (facing2 < 0.0) facing2 = 0.0;
+                    if (facing2 > 1.0) facing2 = 1.0;
+                    double shade = edge_t * edge_t * gps->inner_shadow *
+                                   (1.0 - facing2);
+                    col[0] *= (1.0 - shade);
+                    col[1] *= (1.0 - shade);
+                    col[2] *= (1.0 - shade);
+                }
             }
 
             /* Opacity: clear in the middle of the slab, opaque at the rim. */

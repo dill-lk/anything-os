@@ -23,6 +23,9 @@
 #include "text.h"
 #include "glassparams.h"
 #include "install.h"
+#include "calc.h"
+#include "calcui.h"
+#include "appui.h"
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
 #include <X11/Xft/Xft.h>
@@ -160,7 +163,9 @@ static AppSpec specs[] = {
     { "Terminal", "Terminal",          660, 420 },
     { "Notes",    "Notes",             540, 440 },
     { "Settings", "Settings",          620, 460 },
-    { "About",    "About This System", 560, 420 },
+    { "About",    "About This System", 560, 470 },
+    { "Monitor",  "System Monitor",    486, 430 },
+    { "Calc",     "Calculator",        318, 468 },
 };
 #define NAPP ((int)(sizeof(specs) / sizeof(specs[0])))
 
@@ -182,6 +187,15 @@ static NoticeStack   notices;
 static GlassSettingsUI gsui;
 static Installer     installer;
 static int           installer_on;
+
+/* OS basics. Each app owns its own model here rather than sharing one: the
+ * calculator has a calculation in progress, the monitor has a sampler holding
+ * the previous CPU counters, and neither belongs to the window manager. */
+static SysIdentity   self_id;   /* read once at startup; see main() */
+static CalcState     calc;
+static MonitorState  monitor;
+static int           calc_hover = -1;
+static int           calc_armed = -1;
 
 /* ---------------------------------------------------------------- helpers */
 
@@ -320,93 +334,233 @@ static void paint_menubar(Canvas *c) {
 
 /* ------------------------------------------------------------------- dock */
 static void dock_metrics(int *dx, int *dy, int *dw) {
+    /* The dock is a capsule with real padding: DOCK_PAD on each side and a
+     * gap between icons that is smaller than the padding, so the row reads as
+     * a group floating inside a container rather than a strip of tiles that
+     * happen to be near each other. */
     int total = NAPP * DOCK_ICON + (NAPP - 1) * DOCK_GAP;
-    *dw = total + 40;
+    *dw = total + DOCK_PAD * 2;
     *dx = (SW - *dw) / 2;
-    *dy = SH - DOCK_H + 6;
+    /* Floating, not bolted to the screen edge: a 12 px gap below the capsule
+     * is what makes it read as a surface hovering over the desktop. The first
+     * version sat flush on the bottom pixel row, which looked like a bar. */
+    *dy = SH - DOCK_H - 12;
 }
 
 static void paint_dock(Canvas *c) {
     int dx, dy, dw;
     dock_metrics(&dx, &dy, &dw);
-    int dh = DOCK_H - 10;
+    int dh = DOCK_H;
 
-    /* The dock is the showcase for the material: a free-floating slab of
-     * glass with a heavy blur, so the wallpaper's colour fields bloom through
-     * it, and a bright specular rim along the top edge. */
-    glass_shadow_draw(c, dx, dy, dw, dh, 22, 26, 0.60);
+    /* The dock is the showcase for the material, so it keeps the heaviest
+     * blur in the system - the wallpaper's colour fields bloom through it.
+     *
+     * But it is also smoked rather than bleached. The first version tinted the
+     * slab almost white on a light wallpaper, which made every pale icon
+     * dissolve into it: a probe of that frame found the gap between two tiles
+     * and the tiles themselves within two luminance steps of each other. A
+     * mid-dark tint is what lets a white folder glyph and a pale calculator
+     * tile both sit on it with a visible edge.
+     */
+    glass_shadow_draw(c, dx, dy, dw, dh, 26, 18, 0.52);
     ShapeGroup slab;
     sh_dock_slab(&slab, dx, dy, dw, dh);
-    shell_glass_group(c, &slab, &OPT_DOCK);
-    cv_hline(c, dx + 24, dy + 1, dw - 48, 0xFFFFFF, 0.55);
+    GlassOptics dopt = OPT_DOCK;
+    dopt.tint = 0x0E1725;
+    dopt.tint_alpha = 0.40;
+    shell_glass_group(c, &slab, &dopt);
+    /* A dark wash over the lens, which both steadies the backdrop and gives
+     * the top rim something to sit against. */
+    cv_round_rect(c, dx, dy, dw, dh, dh * 0.48, 0x0B1220, 0.34);
+    /* Specular top edge and a soft inner glow, so the capsule has thickness. */
+    cv_round_rect_ya(c, dx + 1, dy + 1, dw - 2, dh * 0.42, dh * 0.42,
+                     0xFFFFFF, 0.13, 0.0);
+    /* Rim: a hairline around the capsule, brighter along the top edge. */
+    cv_rrect_stroke(c, dx, dy, dw, dh, dh * 0.48, 1.1, 0xFFFFFF, 0.13);
+    cv_push_clip(c, dx, dy, dw, dh * 0.55, dh * 0.48);
+    cv_rrect_stroke(c, dx, dy, dw, dh, dh * 0.48, 1.2, 0xFFFFFF, 0.30);
+    cv_pop_clip(c);
 
     int i;
     for (i = 0; i < NAPP; i++) {
-        int ix = dx + 20 + i * (DOCK_ICON + DOCK_GAP);
-        int iy = dy + 10;
+        int ix = dx + DOCK_PAD + i * (DOCK_ICON + DOCK_GAP);
+        /* Vertically centred in the slab. Ten pixels above and twelve below
+         * put every icon a little high, which the eye reads as a misaligned
+         * row even when the spacing is exact. */
+        int iy = dy + (dh - DOCK_ICON) / 2;
         int lift = (hover == i) ? 7 : 0;
         double sz = DOCK_ICON + (hover == i ? 5 : 0);
         int x = ix - (hover == i ? 2 : 0);
         int y = iy - lift;
 
-        uint32_t body;
+        /* Dock tiles.
+         *
+         * The first version of this drew the rim as a ring of dots - one pixel
+         * every two degrees - and the sheen as three overlapping bars. Probed
+         * against the render, that is exactly what it looked like: each tile
+         * came out as stippled grey noise with no readable glyph. A ring is a
+         * ring (cv_ring), a stroke is a stroke (cv_seg), and a light falloff is
+         * an alpha ramp (cv_round_rect_ya).
+         *
+         * Construction, identical for every tile so the row reads as one set:
+         *
+         *   1. body colour, flat;
+         *   2. a top-to-bottom light ramp over it, so the tile is lit from above;
+         *   3. a broad soft highlight in the upper third, the glassy cap;
+         *   4. a darkening at the bottom, so the tile sits on its own shape;
+         *   5. a bright inner rim, stronger along the top edge;
+         *   6. a dark outer hairline, which stops the tile blurring into the
+         *      dock behind it;
+         *   7. a glyph drawn from strokes and shapes at full contrast.
+         */
+        struct { uint32_t top, bot, ink; } look;
         switch (i) {
-            case 0: body = 0x3D8BE6; break;   /* Files    */
-            case 1: body = 0x1F1F24; break;   /* Terminal */
-            case 2: body = 0xFFC93C; break;   /* Notes    */
-            case 3: body = 0x8E9297; break;   /* Settings */
-            default: body = 0x63686E; break;  /* About    */
+            case 0: look = (typeof(look)){ 0x7FBEF8, 0x2C6AC8, 0xFFFFFF }; break; /* Files     */
+            case 1: look = (typeof(look)){ 0x3C3C46, 0x14141A, 0x8CF0A0 }; break; /* Terminal  */
+            case 2: look = (typeof(look)){ 0xFFE486, 0xEFA61A, 0xFFFDF5 }; break; /* Notes     */
+            case 3: look = (typeof(look)){ 0xD3D9E2, 0x79828E, 0x39414C }; break; /* Settings  */
+            case 4: look = (typeof(look)){ 0xA6AFBA, 0x555D67, 0xFFFFFF }; break; /* About     */
+            /* Monitor is deliberately brighter than the Terminal tile beside
+             * it: on the smoked dock slab a very dark tile disappears, and a
+             * probe of the first pass measured only 11 luminance steps between
+             * this tile and the slab behind it. */
+            case 5: look = (typeof(look)){ 0x7C9CBC, 0x3A5372, 0xEAF7FF }; break; /* Monitor   */
+            /* Calc sits below the smoked slab rather than above it. The slab
+             * reads at luminance 78 once the material actually loads; the old
+             * body sat at 60, which is 18 steps away - exactly on the line, and
+             * a re-probe after the material fix found it on the wrong side of
+             * it. Darkening keeps the tile distinct and matches the app's own
+             * dark keypad panel. */
+            default:look = (typeof(look)){ 0x2A3541, 0x12181F, 0xF2F6FB }; break; /* Calc      */
         }
 
-        /* each icon is itself a little glass tile: shadow, body, sheen */
-        glass_shadow(c, x, y + 2, sz, sz, sz * 0.28, 7, 0.30);
-        cv_round_rect(c, x, y, sz, sz, sz * 0.28, body, 1.0);
-        cv_round_rect(c, x, y, sz, sz * 0.5, sz * 0.28, 0xFFFFFF, 0.18);
-        cv_round_rect(c, x, y, sz, sz, sz * 0.28, 0x000000, 0.06);
-        /* inner rim */
+        double r = sz * 0.245;
+        double cx2 = x + sz * 0.5, cy2 = y + sz * 0.5;
+
+        /* A tight contact shadow. The old one used spread 9 at alpha 0.30 on a
+         * 44 px tile, so the shadow was nearly as large as the icon and bled
+         * into the neighbouring tiles. */
+        cv_shadow(c, x, y + 2.0, sz, sz, r, 4, hover == i ? 0.44 : 0.28);
+
+        /* 1 + 2: body, then the light ramp. */
+        cv_round_rect(c, x, y, sz, sz, r, look.bot, 0.99);
+        cv_push_clip(c, x, y, sz, sz, r);
+        cv_round_rect_ya(c, x, y, sz, sz, r, look.top, 0.94, 0.0);
+        /* 3: the cap highlight. Kept low: a strong white wash over the top
+         * half desaturates the tile and leaves the glyph sitting in haze. */
+        cv_round_rect_ya(c, x, y, sz, sz * 0.46, r, 0xFFFFFF, 0.16, 0.0);
+        /* 4: just enough weight at the bottom to seat the tile. */
+        cv_round_rect_ya(c, x, y + sz * 0.66, sz, sz * 0.34, r,
+                         0x000000, 0.0, 0.11);
+        cv_pop_clip(c);
+
+        /* 5: inner rim. Brighter where the light comes from. */
+        cv_ring(c, cx2, cy2, sz * 0.5 - 1.0, 1.5, 0xFFFFFF, 0.16);
+        cv_push_clip(c, x, y, sz, sz * 0.5, r);
+        cv_ring(c, cx2, cy2, sz * 0.5 - 1.0, 1.5, 0xFFFFFF, 0.34);
+        cv_pop_clip(c);
+        /* 6: outer hairline. */
+        cv_ring(c, cx2, cy2, sz * 0.5 - 0.4, 1.0, 0x000000, 0.16);
+
+        /* 7: the glyph. */
         {
-            int a;
-            for (a = 0; a < 360; a += 4) {
-                double rad = a * M_PI / 180.0;
-                int px = (int)(x + sz / 2 + cos(rad) * (sz / 2 - 1));
-                int py = (int)(y + sz / 2 + sin(rad) * (sz / 2 - 1));
-                cv_blend_px(c, px, py, 0xFFFFFF, 0.10);
+            double gx = cx2, gy = cy2;
+            double u = sz / 44.0;
+            uint32_t ink = look.ink;
+
+            if (i == 0) {                          /* Files: a folder */
+                /* Back plate, then the front face over it, so the tab is a
+                 * real fold rather than a second rectangle stuck on top. */
+                cv_round_rect(c, gx - 11 * u, gy - 9 * u, 11 * u, 6 * u,
+                              2.2 * u, ink, 0.80);
+                cv_round_rect(c, gx - 11 * u, gy - 6 * u, 22 * u, 15 * u,
+                              3.0 * u, ink, 0.98);
+                cv_round_rect_ya(c, gx - 11 * u, gy - 6 * u, 22 * u, 15 * u,
+                                 3.0 * u, 0x000000, 0.0, 0.16);
+                cv_seg(c, gx - 11 * u, gy - 3.4 * u, gx + 11 * u, gy - 3.4 * u,
+                       1.2 * u, 0x2C6AC8, 0.35);
+            } else if (i == 1) {                   /* Terminal: >_ */
+                cv_seg(c, gx - 9 * u, gy - 6 * u, gx - 2.5 * u, gy,
+                       2.6 * u, ink, 1.0);
+                cv_seg(c, gx - 2.5 * u, gy, gx - 9 * u, gy + 6 * u,
+                       2.6 * u, ink, 1.0);
+                cv_seg(c, gx + 1.5 * u, gy + 6 * u, gx + 9.5 * u, gy + 6 * u,
+                       2.6 * u, ink, 0.92);
+            } else if (i == 2) {                   /* Notes: a ruled page */
+                cv_round_rect(c, gx - 9 * u, gy - 11 * u, 18 * u, 22 * u,
+                              3.2 * u, ink, 0.97);
+                cv_round_rect_ya(c, gx - 9 * u, gy - 11 * u, 18 * u, 22 * u,
+                                 3.2 * u, 0x000000, 0.0, 0.10);
+                {
+                    int k;
+                    /* A short first line, as if a sentence were in progress. */
+                    cv_seg(c, gx - 5 * u, gy - 6.5 * u, gx + 1 * u, gy - 6.5 * u,
+                           1.6 * u, 0xD8A423, 0.85);
+                    for (k = 0; k < 3; k++)
+                        cv_seg(c, gx - 5 * u, gy - 2.0 * u + k * 4.4 * u,
+                               gx + 5 * u, gy - 2.0 * u + k * 4.4 * u,
+                               1.6 * u, 0x9A7A2E, (k == 2 ? 0.55 : 0.72));
+                }
+            } else if (i == 3) {                   /* Settings: a gear */
+                int k;
+                for (k = 0; k < 8; k++) {
+                    double a2 = k * M_PI / 4 + M_PI / 8;
+                    double tx = gx + cos(a2) * 10.6 * u;
+                    double ty = gy + sin(a2) * 10.6 * u;
+                    cv_round_rect(c, tx - 2.5 * u, ty - 2.5 * u,
+                                  5.0 * u, 5.0 * u, 1.8 * u, ink, 0.95);
+                }
+                cv_ring(c, gx, gy, 7.4 * u, 5.4 * u, ink, 0.97);
+                cv_circle(c, gx, gy, 3.2 * u, look.bot, 0.90);
+            } else if (i == 4) {                   /* About: an info mark */
+                cv_ring(c, gx, gy, 10.2 * u, 2.0 * u, ink, 0.96);
+                cv_circle(c, gx, gy - 5.4 * u, 1.9 * u, ink, 1.0);
+                cv_seg(c, gx, gy - 1.4 * u, gx, gy + 6.4 * u, 3.0 * u, ink, 1.0);
+            } else if (i == 5) {                   /* Monitor: a pulse trace */
+                /* A real polyline: flat, one spike, flat, a smaller dip, flat.
+                 * Drawn as strokes, so the line is continuous at any width. */
+                double px2[9] = { -13, -7, -4, -1, 1.5, 4.5, 8, 11, 13 };
+                double py2[9] = {   1,  1,  1, -8,  1.5, 3.5, 1, -3, 1 };
+                int k;
+                for (k = 0; k < 8; k++)
+                    cv_seg(c, gx + px2[k] * u, gy + py2[k] * u,
+                           gx + px2[k + 1] * u, gy + py2[k + 1] * u,
+                           2.2 * u, ink, 0.97);
+                cv_seg(c, gx - 13 * u, gy + 12 * u, gx + 13 * u, gy + 12 * u,
+                       1.4 * u, ink, 0.35);
+            } else {                               /* Calc: display and keys */
+                cv_round_rect(c, gx - 10 * u, gy - 12 * u, 20 * u, 6.0 * u,
+                              1.8 * u, 0x2C3A4A, 0.95);
+                cv_seg(c, gx - 7 * u, gy - 9 * u, gx + 2 * u, gy - 9 * u,
+                       1.4 * u, 0xFFFFFF, 0.70);
+                {
+                    int r2, c2;
+                    for (r2 = 0; r2 < 3; r2++)
+                        for (c2 = 0; c2 < 3; c2++) {
+                            uint32_t kc = (c2 == 2) ? 0xE8A93A : 0xF4F7FB;
+                            cv_round_rect(c,
+                                          gx - 10 * u + c2 * 7.0 * u,
+                                          gy - 3.5 * u + r2 * 5.4 * u,
+                                          5.6 * u, 4.0 * u, 1.4 * u, kc, 0.96);
+                        }
+                }
             }
         }
 
-        int gx = x + (int)(sz / 2), gy = y + (int)(sz / 2);
-        if (i == 0) {                      /* Files: a folder */
-            cv_round_rect(c, gx - 12, gy - 2, 24, 15, 3, 0xFFFFFF, 0.97);
-            cv_round_rect(c, gx - 12, gy - 8, 12, 8, 2, 0xFFFFFF, 0.97);
-            cv_rect(c, gx - 12, gy - 1, 24, 1.6, 0x3D8BE6, 0.45);
-        } else if (i == 1) {               /* Terminal: a prompt */
-            text_center(c, f_ui, ">_", gx - 14, 28, gy - 7, 0xE8E8EC, 0.98);
-        } else if (i == 2) {               /* Notes: ruled lines */
-            cv_rect(c, gx - 9, gy - 7, 18, 2, 0x7A5E10, 0.85);
-            cv_rect(c, gx - 9, gy - 2, 18, 2, 0x7A5E10, 0.85);
-            cv_rect(c, gx - 9, gy + 3, 11, 2, 0x7A5E10, 0.85);
-        } else if (i == 3) {               /* Settings: a gear */
-            int k;
-            for (k = 0; k < 8; k++) {
-                double a = k * M_PI / 4 + 0.2;
-                cv_round_rect(c, gx + cos(a) * 8 - 2.2,
-                              gy + sin(a) * 8 - 2.2, 4.4, 4.4, 1.5,
-                              0xF2F2F4, 0.98);
-            }
-            cv_circle(c, gx, gy, 8.5, 0xF2F2F4, 0.98);
-            cv_circle(c, gx, gy, 3.6, body, 1.0);
-        } else {                           /* About: an i */
-            cv_circle(c, gx, gy - 6, 1.8, 0xFFFFFF, 0.95);
-            cv_round_rect(c, gx - 1.4, gy - 2, 2.8, 10, 1.4, 0xFFFFFF, 0.95);
+        /* Open indicator: a small dot under the tile, not on it. It used to
+         * be drawn 2 px wide in the middle of the icon row, where it read as a
+         * smudge on the tile rather than a marker beneath it. */
+        {
+            int j;
+            for (j = 0; j < MAX_WIN; j++)
+                if (wins[j].used && wins[j].app == i) {
+                    cv_circle(c, x + sz * 0.5, dy + dh - 6.0, 2.1,
+                              0xFFFFFF, 0.62);
+                    cv_circle(c, x + sz * 0.5, dy + dh - 6.0, 1.6,
+                              0x1B2A3C, 0.55);
+                    break;
+                }
         }
-
-        /* open indicator */
-        int j;
-        for (j = 0; j < MAX_WIN; j++)
-            if (wins[j].used && wins[j].app == i) {
-                cv_circle(c, gx, dy + dh - 6, 2.0, 0x000000, 0.45);
-                break;
-            }
     }
 }
 
@@ -454,39 +608,21 @@ static void paint_files(Canvas *c, int x, int y, int w, int h) {
 }
 
 static void paint_terminal(Canvas *c, int x, int y, int w, int h) {
-    /* One inset pane with tight corners: the glass contributes the rim and a
-     * cold frost, and the terminal stays dark on top of it. */
-    ShapeGroup tg;
-    sh_app_terminal(&tg, x, y, w, h);
-    GlassOptics to = OPT_WIDGET;
-    to.alpha = 0.70;
-    to.tint = 0x0E1A22;
-    to.tint_alpha = 0.55;
-    shell_glass_group(c, &tg, &to);
+    /* The transcript comes from the running system. This used to be a
+     * hardcoded list including a kernel version nothing had checked, which is
+     * exactly the kind of invented value the rest of this tree avoids. */
+    terminal_draw(c, x, y, w, h, &self_id, backend_reason);
+}
 
-    cv_rect(c, x, y, w, h, 0x16161A, 0.90);
-    const char *ln[] = {
-        "anything@os ~ % uname -sr",
-        "Linux 6.1.0-56-amd64",
-        "",
-        "anything@os ~ % anything --status",
-        "  display   X11 :0  1920x1080",
-        "  desktop   anything-desktop  (C + Xlib)",
-        "  renderer  software, CPU",
-        "  linux     native",
-        "  windows   Wine 8.0",
-        "  android   pending",
-        "",
-        "anything@os ~ % _",
-    };
-    int i;
-    for (i = 0; i < (int)(sizeof(ln) / sizeof(ln[0])); i++) {
-        uint32_t col = 0xD8D8DC;
-        if (strstr(ln[i], "anything@os")) col = 0x7FD88F;
-        else if (strstr(ln[i], "--status")) col = 0x7FD88F;
-        else if (ln[i][0] == ' ') col = 0xB8B8BE;
-        text(c, f_ui, ln[i], x + 16, y + 14 + i * 21, col, 1.0);
-    }
+static void paint_monitor(Canvas *c, int x, int y, int w, int h) {
+    /* Refresh on paint, so the numbers in the window are the numbers now
+     * rather than the numbers when the window opened. */
+    monitor_refresh(&monitor);
+    monitor_draw(c, x, y, w, h, &monitor);
+}
+
+static void paint_calculator(Canvas *c, int x, int y, int w, int h) {
+    calcui_draw(c, x, y, w, h, &calc, calc_hover, calc_armed);
 }
 
 static void paint_notes(Canvas *c, int x, int y, int w, int h) {
@@ -540,66 +676,16 @@ static void paint_settings(Canvas *c, int x, int y, int w, int h) {
 }
 
 
-static void paint_about(Canvas *c, int x, int y, int w, int h) {
-    cv_rect(c, x, y, w, h, 0xFFFFFF, 0.86);
-    int cx = x + w / 2;
-
-    /* The mark is a disc, not a rounded square. The shape library asks for a
-     * huge radius and the renderer clamps it to a circle, which is the honest
-     * way to express "this is round" without duplicating the clamp rule. */
-    ShapeGroup ag;
-    sh_app_about(&ag, x, y, w, h);
-    GlassOptics ao = OPT_WIDGET;
-    ao.alpha = 0.92;
-    shell_glass_group(c, &ag, &ao);
-
-    /* The gradient sits inside the disc, clipped to the circle, and only
-     * partly opaque - so the refracted backdrop still shows through the body
-     * and the mark is glass with colour in it rather than a painted coin. */
-    cv_push_clip(c, cx - 32, y + 26, 64, 64, 32);
-    cv_gradient(c, cx - 32, y + 26, 64, 64, 0x4C90DB, 0x1A3563);
-    cv_rect(c, cx - 32, y + 26, 64, 64, 0xFFFFFF, 0.0);
-    cv_pop_clip(c);
-    cv_circle(c, cx, y + 58, 17, 0xFFFFFF, 0.95);
-    /* A bright top-left arc, so the disc reads as a dome of glass. */
-    {
-        int a;
-        for (a = 150; a <= 330; a += 3) {
-            double rad = a * M_PI / 180.0;
-            cv_blend_px(c, (int)(cx + cos(rad) * 31.0),
-                        (int)(y + 58 + sin(rad) * 31.0), 0xFFFFFF, 0.30);
-        }
-    }
-
-    text_center(c, f_title, "Anything OS", x, w, y + 100, C_TEXT, 1.0);
-    text_center(c, f_ui_small, "0.3  -  native X11 desktop", x, w,
-                y + 121, C_DIM, 1.0);
-
-    const char *k[][2] = {
-        { "Kernel",  "6.1.0-56-amd64" },
-        { "Display", "X11, 1920x1080" },
-        { "Desktop", "anything-desktop (C/Xlib)" },
-        { "Linux",   "native" },
-        { "Windows", "Wine 8.0" },
-        { "Android", "pending" },
-    };
-    int i;
-    for (i = 0; i < 6; i++) {
-        int ry = y + 152 + i * 25;
-        text(c, f_ui, k[i][0], x + 78, ry, C_DIM, 1.0);
-        text(c, f_ui, k[i][1], x + 190, ry, C_TEXT, 0.95);
-    }
-    text_center(c, f_ui_small, "No proprietary components redistributed",
-                x, w, y + h - 22, C_DIM, 1.0);
-}
-
 static void paint_app(Canvas *c, Win *w, int cx, int cy, int cw, int ch) {
     switch (w->app) {
         case 0: paint_files(c, cx, cy, cw, ch); break;
         case 1: paint_terminal(c, cx, cy, cw, ch); break;
         case 2: paint_notes(c, cx, cy, cw, ch); break;
         case 3: paint_settings(c, cx, cy, cw, ch); break;
-        default: paint_about(c, cx, cy, cw, ch); break;
+        case 4: about_draw(c, cx, cy, cw, ch, &self_id, backend_reason); break;
+        case 5: paint_monitor(c, cx, cy, cw, ch); break;
+        case 6: paint_calculator(c, cx, cy, cw, ch); break;
+        default: break;
     }
 }
 
@@ -821,8 +907,10 @@ static void spotlight_do(int item) {
     case 2: win_open(2); break;              /* Notes                 */
     case 3: win_open(3); break;              /* Settings              */
     case 4: win_open(4); break;              /* About This System     */
-    case 5: cc.open = 1; break;              /* Control Centre        */
-    case 6:                                   /* Lock Screen: hide all */
+    case 5: win_open(5); break;              /* System Monitor        */
+    case 6: win_open(6); break;              /* Calculator            */
+    case 7: cc.open = 1; break;              /* Control Centre        */
+    case 8:                                   /* Lock Screen: hide all */
         { int i; for (i = 0; i < MAX_WIN; i++) wins[i].used = 0;
           menu_open = 0; cc.open = 0; }
         break;
@@ -846,9 +934,10 @@ static int dock_hit(int mx, int my) {
     int dx, dy, dw, i;
     dock_metrics(&dx, &dy, &dw);
     for (i = 0; i < NAPP; i++) {
-        int ix = dx + 20 + i * (DOCK_ICON + DOCK_GAP);
+        int ix = dx + DOCK_PAD + i * (DOCK_ICON + DOCK_GAP);
+        int iy = dy + (DOCK_H - DOCK_ICON) / 2;
         if (mx >= ix && mx < ix + DOCK_ICON &&
-            my >= dy + 5 && my < dy + 11 + DOCK_ICON) return i;
+            my >= iy - 4 && my < iy + DOCK_ICON + 6) return i;
     }
     return -1;
 }
@@ -938,8 +1027,8 @@ static XftFont *open_font(const char *family, double px, int bold) {
 static void demo_dock_pointer(int idx) {
     int dx, dy, dw;
     dock_metrics(&dx, &dy, &dw);
-    int ix = dx + 20 + idx * (DOCK_ICON + DOCK_GAP) + DOCK_ICON / 2;
-    int iy = dy + 11 + DOCK_ICON / 2;
+    int ix = dx + DOCK_PAD + idx * (DOCK_ICON + DOCK_GAP) + DOCK_ICON / 2;
+    int iy = dy + DOCK_H / 2;
     XWarpPointer(g_dpy, None, root, 0, 0, 0, 0, ix, iy);
     hover = idx;
     XFlush(g_dpy);
@@ -949,6 +1038,8 @@ int main(int argc, char **argv) {
     int i;
     const char *shot = NULL;
     int shot_now = 0;
+    int shot_exit = 0;   /* --screenshot-and-exit: one frame, then stop   */
+    int clean_start = 0; /* --clean: no default windows at startup        */
     const char *force_cpu = NULL;
     const char *record = NULL;
     int record_frames = 0;
@@ -957,11 +1048,21 @@ int main(int argc, char **argv) {
     for (i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--screenshot") && i + 1 < argc) {
             shot = argv[++i]; shot_now = 1;
+            /* A capture tool wants one frame and an exit status, not a
+             * desktop that stays resident. Without this a scripted run leaves
+             * a live shell behind, and the next run draws on top of it -
+             * which produces a screenshot that is two desktops at once. */
+            if (i + 1 < argc && !strcmp(argv[i + 1], "--exit")) {
+                shot_exit = 1;
+                i++;
+            }
         } else if (!strcmp(argv[i], "--demo")) {
             demo_on = 1;
         } else if (!strcmp(argv[i], "--record") && i + 2 < argc) {
             record = argv[++i];
             record_frames = atoi(argv[++i]);
+        } else if (!strcmp(argv[i], "--clean")) {
+            clean_start = 1;
         } else if (!strcmp(argv[i], "--ui") && i + 1 < argc) {
             ui = argv[++i];
         } else if (!strcmp(argv[i], "--renderer") && i + 1 < argc) {
@@ -1030,15 +1131,30 @@ int main(int argc, char **argv) {
     /* Load any saved material before the first frame, so the desktop comes up
      * with the user's tuning rather than the shipped look. */
     glass_params_load();
+
+    /* The OS basics. sys_identity() is read once because it cannot change
+     * while the session runs; the monitor keeps its own CPU sampler so its
+     * figure is an interval rather than the since-boot average. */
+    sys_identity(&self_id);
+    calc_init(&calc);
+    monitor_init(&monitor);
+    monitor_refresh(&monitor);
+
     notice_push(&notices, "Anything OS",
                 use_gpu ? "GPU renderer active" : "CPU renderer active");
     notice_push(&notices, "Desktop ready",
                 "Press Super+Space to search");
 
-    win_open(1);
-    win_open(0);
-    wins[0].x = SW / 2 + 30;
-    wins[0].y = MENUBAR_H + 70;
+    /* The default desktop: a terminal and Files, so a fresh session is not an
+     * empty screen. `--clean` skips this, which is what an app screenshot
+     * wants - otherwise the app under inspection is drawn on top of two other
+     * windows and the frame shows three applications at once. */
+    if (!clean_start) {
+        win_open(1);
+        win_open(0);
+        wins[0].x = SW / 2 + 30;
+        wins[0].y = MENUBAR_H + 70;
+    }
 
     /* Open a shell surface for inspection/recording. This sets the same state
      * the real input path sets - it is not a separate drawing mode, so what a
@@ -1049,6 +1165,33 @@ int main(int argc, char **argv) {
         snprintf(sp.query, sizeof sp.query, "%s", "s");
     }
     if (ui && !strcmp(ui, "glass")) win_open(3);
+
+    /* The OS basics, openable from the command line so each can be rendered
+     * and inspected on its own. This is what makes a screenshot of an app a
+     * claim with evidence behind it rather than a mock-up. */
+    if (ui && !strcmp(ui, "calc")) {
+        win_open(6);
+        /* Show a finished sum, so the display and the pending-operation line
+         * are both visible in the inspection frame. */
+        const char *k = "12.5+7.25=";
+        for (; *k; k++) calc_key(&calc, *k);
+    }
+    if (ui && !strcmp(ui, "calc-error")) {
+        win_open(6);
+        const char *k = "8/0=";
+        for (; *k; k++) calc_key(&calc, *k);
+    }
+    if (ui && !strcmp(ui, "monitor")) {
+        win_open(5);
+        /* Two samples, so the CPU figure is a real interval rather than the
+         * since-boot average the first read can only report. */
+        monitor_refresh(&monitor);
+        struct timespec tv = { 0, 120 * 1000 * 1000 };
+        nanosleep(&tv, NULL);
+        monitor_refresh(&monitor);
+    }
+    if (ui && !strcmp(ui, "about")) win_open(4);
+    if (ui && !strcmp(ui, "terminal")) win_open(1);
     if (ui && !strcmp(ui, "install")) { installer_on = 1; installer.page = INS_PAGE_DISK; }
     if (ui && !strcmp(ui, "install-welcome")) {
         installer_on = 1;
@@ -1098,8 +1241,23 @@ int main(int argc, char **argv) {
     compose();
 
     if (shot_now) {
-        if (cv_write_png(&cv, shot)) printf("wrote %s\n", shot);
-        /* keep running so the real GUI is live as well */
+        /* Report the layout that was actually composed. A screenshot is only
+         * evidence if the geometry in it is knowable; this lets a test probe
+         * the exact rectangle a window occupies instead of inferring it from
+         * pixel transitions in a busy frame. */
+        int wi;
+        for (wi = 0; wi < MAX_WIN; wi++)
+            if (wins[wi].used)
+                printf("window %d app=%d x=%d y=%d w=%d h=%d z=%d\n",
+                       wi, wins[wi].app, wins[wi].x, wins[wi].y,
+                       wins[wi].w, wins[wi].h, wins[wi].z);
+        int wrote = cv_write_png(&cv, shot);
+        if (wrote) printf("wrote %s\n", shot);
+        if (shot_exit) {
+            XCloseDisplay(g_dpy);
+            cv_free(&cv);
+            return wrote ? 0 : 1;
+        }
     }
 
     /* ---------------------------------------------------------- recording --
@@ -1213,6 +1371,21 @@ int main(int argc, char **argv) {
         case ButtonPress: {
             int mx = e.xbutton.x, my = e.xbutton.y;
 
+            /* Scroll wheel. X reports the wheel as buttons 4 and 5; they are
+             * not press events in any other sense, so they are handled here
+             * and never reach the click logic - otherwise a scroll over the
+             * Settings sheet would count as a click on whatever row it
+             * happened to be over. */
+            if (e.xbutton.button == Button4 || e.xbutton.button == Button5) {
+                int dir = (e.xbutton.button == Button4) ? -1 : 1;
+                double gx, gy, gw, gh;
+                gs_rect(SW, SH, &gx, &gy, &gw, &gh);
+                if (mx >= gx && mx <= gx + gw && my >= gy && my <= gy + gh) {
+                    if (gs_scroll(&gsui, SH, dir * 2)) compose();
+                }
+                break;
+            }
+
             /* The installer is modal, so it gets the press before anything
              * else and swallows it even when the click lands outside the
              * sheet. A dialog that lets you reach the desktop behind it is a
@@ -1324,6 +1497,28 @@ int main(int argc, char **argv) {
                 break;
             }
             if (menu_open) { menu_open = 0; }
+
+            /* Calculator keys. Checked before the generic window logic, and
+             * before the title-bar drag, so pressing a key can never start
+             * moving the window. The hit-test walks the same table the
+             * painter does, through the same rect function. */
+            {
+                Win *cw = win_at(mx, my);
+                if (cw && cw->app == 6) {
+                    double px, py, pw, ph;
+                    calcui_pad_rect(cw->x + 1, cw->y + TITLEBAR_H,
+                                    cw->w - 2, cw->h - TITLEBAR_H - 1,
+                                    &px, &py, &pw, &ph);
+                    int k = calc_key_at(px, py, pw, ph, mx, my);
+                    if (k >= 0) {
+                        calc_armed = k;
+                        calc_key(&calc, calc_keypad()[k].key);
+                        compose();
+                        break;
+                    }
+                }
+            }
+
             int d = dock_hit(mx, my);
             if (d >= 0) { win_open(d); compose(); break; }
             Win *w = win_at(mx, my);
@@ -1339,6 +1534,7 @@ int main(int argc, char **argv) {
         }
         case ButtonRelease: {
             for (i = 0; i < MAX_WIN; i++) wins[i].dragging = 0;
+            if (calc_armed >= 0) { calc_armed = -1; compose(); }
             if (gsui.dragging >= 0) {
                 /* Persist once, on release, not on every motion event: the
                  * file is only meant to change when the value settles. */
@@ -1367,6 +1563,27 @@ int main(int argc, char **argv) {
                     if (wins[i].y < MENUBAR_H) wins[i].y = MENUBAR_H;
                     moved = 1;
                 }
+            /* A calculator key highlights under the pointer, from the same
+             * table as its click target. */
+            {
+                int nhover = -1;
+                Win *hw = win_at(e.xmotion.x, e.xmotion.y);
+                if (hw && hw->app == 6) {
+                    double px, py, pw, ph;
+                    calcui_pad_rect(hw->x + 1, hw->y + TITLEBAR_H,
+                                    hw->w - 2, hw->h - TITLEBAR_H - 1,
+                                    &px, &py, &pw, &ph);
+                    nhover = calc_key_at(px, py, pw, ph,
+                                         e.xmotion.x, e.xmotion.y);
+                }
+                static int last_calc_hover = -1;
+                if (nhover != last_calc_hover) {
+                    last_calc_hover = nhover;
+                    calc_hover = nhover;
+                    compose();
+                }
+            }
+
             int nh = dock_hit(e.xmotion.x, e.xmotion.y);
             int ncc = cc.open ? cc_hit(&cc, SW, SH, e.xmotion.x, e.xmotion.y) : -1;
 
@@ -1470,6 +1687,37 @@ int main(int argc, char **argv) {
                     }
                 }
                 break;
+            }
+
+            /* The calculator takes the keyboard when it is the front window.
+             * A calculator you have to click one key at a time is not usable,
+             * and the engine already speaks plain characters, so the mapping
+             * from key to engine is the character itself. */
+            {
+                Win *fw = NULL;
+                for (i = 0; i < MAX_WIN; i++)
+                    if (wins[i].used && wins[i].z == ztop) fw = &wins[i];
+                if (fw && fw->app == 6) {
+                    char k = 0;
+                    if (ks >= XK_0 && ks <= XK_9) k = (char)('0' + (ks - XK_0));
+                    else if (ks >= XK_KP_0 && ks <= XK_KP_9)
+                        k = (char)('0' + (ks - XK_KP_0));
+                    else if (ks == XK_plus || ks == XK_KP_Add) k = '+';
+                    else if (ks == XK_minus || ks == XK_KP_Subtract) k = '-';
+                    else if (ks == XK_asterisk || ks == XK_KP_Multiply) k = '*';
+                    else if (ks == XK_slash || ks == XK_KP_Divide) k = '/';
+                    else if (ks == XK_period || ks == XK_KP_Decimal) k = '.';
+                    else if (ks == XK_Return || ks == XK_KP_Enter ||
+                             ks == XK_equal) k = '=';
+                    else if (ks == XK_percent) k = '%';
+                    else if (ks == XK_BackSpace) k = 'B';
+                    else if (ks == XK_Delete || ks == XK_Escape) k = 'C';
+                    if (k) {
+                        calc_key(&calc, k);
+                        compose();
+                        break;
+                    }
+                }
             }
 
             if (ks == XK_Escape) {

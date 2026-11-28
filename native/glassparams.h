@@ -39,6 +39,15 @@ typedef struct {
     double glow_bias;
     double glow_edge0;
     double glow_edge1;
+
+    /* --- Vibrancy and body shading ------------------------------------
+     * These are what separate a vibrant system surface from a clear lens.
+     * Kept live for the same reason as the rest: the Settings panel has to be
+     * able to change them, and a slider that does nothing is a lie. */
+    double vibrancy;      /* backdrop lift at the centre of the body      */
+    double contrast;      /* sample contrast before the lift              */
+    double inner_shadow;  /* dark hairline inside the unlit edge          */
+    double bevel_aniso;   /* 1.0 = circular bevel, 0 = fully axis-aligned */
 } GlassParams;
 
 /* The one live instance. Both renderers read it every frame. */

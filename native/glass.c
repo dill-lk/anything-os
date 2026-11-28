@@ -160,7 +160,11 @@ static double rrect_coverage(double px, double py, double x, double y,
     double qx = fabs(px - cx) - (hw - r);
     double qy = fabs(py - cy) - (hh - r);
     double ax = qx > 0 ? qx : 0, ay = qy > 0 ? qy : 0;
-    double d = sqrt(ax * ax + ay * ay) + (qx > qy ? qx : qy) - r;
+    /* Clamped, exactly as gfx.c: see the note there. A glass lens and the
+     * painted shape drawn on top of it must agree on where the edge is. */
+    double inside = (qx > qy ? qx : qy);
+    if (inside > 0) inside = 0;
+    double d = sqrt(ax * ax + ay * ay) + inside - r;
     double cov = 0.5 - d;
     if (cov < 0) return 0;
     if (cov > 1) return 1;

@@ -68,6 +68,13 @@ uniform float uGlowBias;
 uniform float uGlowEdge0;
 uniform float uGlowEdge1;
 
+/* Vibrancy and body shading. Same names and order as GlassParams in
+ * glassparams.h, so the slider-to-uniform mapping stays mechanical. */
+uniform float uVibrancy;
+uniform float uContrast;
+uniform float uInnerShadow;
+uniform float uBevelAniso;
+
 /* Signed distance to a rounded rectangle; negative inside.
  *
  * The exact Euclidean form, identical to glass_sd_rect() in optic. A
@@ -125,6 +132,17 @@ void main() {
     float angle = edgeT * 1.5707963267948966;
     vec3 N = normalize(vec3(grad * sin(angle), cos(angle)));
 
+    /* Anisotropic rim. A polished edge is ground on a wheel, so the long
+     * edges bend over a wider span than the corners. The outward gradient
+     * already points along the dominant axis, so weighting the tilt by that
+     * component gives long edges a wide soft bend and keeps the corners
+     * tighter. uBevelAniso = 1.0 leaves the bevel circular. */
+    {
+        float along = max(abs(grad.x), abs(grad.y));
+        float w = 1.0 - uBevelAniso * (1.0 - along);
+        N = normalize(vec3(grad * (sin(angle) * w), cos(angle)));
+    }
+
     /* ---------------------------------------------------- magnification --
      * The sample point is pulled toward the group's centre by a factor that
      * depends only on how far into the slab this pixel is. At the very edge
@@ -174,6 +192,17 @@ void main() {
     float lum = dot(col, vec3(0.2126, 0.7152, 0.0722));
     col = max(mix(vec3(lum), col, G_K_SATURATION), vec3(0.0));
 
+    /* Vibrancy. A system surface lifts the wallpaper behind it so text stays
+     * readable over any backdrop, fading to nothing at the rim so the bevel
+     * stays governed by refraction. Contrast is applied first, around
+     * mid-grey, so a bright wallpaper cannot clip to white under the lift. */
+    col = 0.5 + (col - 0.5) * uContrast;
+    {
+        float inside = smoothstep(0.0, 1.0, 1.0 - edgeT);
+        float lift = uVibrancy * inside;
+        col = col + (1.0 - col) * lift * 0.85;
+    }
+
     /* Beer-Lambert absorption: colour by path length through the glass. */
     float path = 1.0 / max(N.z, 0.14);
     vec3 absorb = exp(-uAbsorb * (1.0 - uTint) * path * 0.12);
@@ -206,6 +235,16 @@ void main() {
         g = g * g * (3.0 - 2.0 * g);
         float amt = g * uGlowWeight * 0.35;
         col += amt * vec3(0.92, 0.96, 1.00);
+    }
+
+    /* Inner shadow: the slab's own thickness. Light is absorbed before it
+     * reaches the far inner face of the bevel, so the edge away from the key
+     * light carries a dark hairline. Confined to the bevel, so the flat
+     * centre is untouched. */
+    {
+        float facing2 = clamp(dot(grad, lightDir) * 0.5 + 0.5, 0.0, 1.0);
+        float shade = edgeT * edgeT * uInnerShadow * (1.0 - facing2);
+        col *= 1.0 - shade;
     }
 
     /* Fresnel: grazing angles reflect more, as on real glass. */

@@ -33,6 +33,10 @@ static const GsField gs_fields[GS_FIELDS] = {
     { "Glow bias",     -1.0,   1.0,  0.01 },
     { "Glow edge0",    -1.0,   1.5,  0.01 },
     { "Glow edge1",    -1.5,   1.0,  0.01 },
+    { "Vibrancy",       0.0,   1.0,  0.01 },
+    { "Contrast",       0.5,   3.0,  0.01 },
+    { "Inner shadow",   0.0,   0.8,  0.01 },
+    { "Rim anisotropy", 0.0,   1.0,  0.01 },
 };
 
 void gs_range(int field, double *lo, double *hi, double *step) {
@@ -63,6 +67,10 @@ double gs_get(int field) {
     case GS_GLOW_BIAS:      return p->glow_bias;
     case GS_GLOW_EDGE0:     return p->glow_edge0;
     case GS_GLOW_EDGE1:     return p->glow_edge1;
+    case GS_VIBRANCY:       return p->vibrancy;
+    case GS_CONTRAST:       return p->contrast;
+    case GS_INNER_SHADOW:   return p->inner_shadow;
+    case GS_BEVEL_ANISO:    return p->bevel_aniso;
     }
     return 0.0;
 }
@@ -83,6 +91,10 @@ void gs_set(int field, double v) {
     case GS_GLOW_BIAS:      p->glow_bias = v; break;
     case GS_GLOW_EDGE0:     p->glow_edge0 = v; break;
     case GS_GLOW_EDGE1:     p->glow_edge1 = v; break;
+    case GS_VIBRANCY:       p->vibrancy = v; break;
+    case GS_CONTRAST:       p->contrast = v; break;
+    case GS_INNER_SHADOW:   p->inner_shadow = v; break;
+    case GS_BEVEL_ANISO:    p->bevel_aniso = v; break;
     }
     glass_params_clamp(p);
 }
@@ -95,7 +107,11 @@ void gs_init(GlassSettingsUI *ui) {
 
 void gs_rect(int sw, int sh, double *x, double *y, double *w, double *h) {
     *w = 430;
-    *h = (sh < 720 ? sh : 720) - 90;
+    /* The sheet is as tall as the display allows. There are seventeen live
+     * controls now, and a panel that fits them all is better than one that
+     * hides half of them behind a scroll nobody knows about - so the scroll
+     * is a fallback for short screens, not the normal case. */
+    *h = (sh < 870 ? sh : 870) - 90;
     if (*h < 380) *h = 380;
     *x = (sw - *w) / 2;
     *y = 60;
@@ -103,17 +119,48 @@ void gs_rect(int sw, int sh, double *x, double *y, double *w, double *h) {
 
 /* Row geometry. The value area occupies the right column, the label the left. */
 
+int gs_visible_rows(int sh) {
+    double x, y, w, h;
+    gs_rect(1280, sh > 0 ? sh : 720, &x, &y, &w, &h);
+    double body = h - GS_PAD_TOP - GS_PAD_BOTTOM;
+    int rows = (int)(body / GS_ROW_H);
+    if (rows < 1) rows = 1;
+    if (rows > GS_FIELDS) rows = GS_FIELDS;
+    return rows;
+}
+
+static int gs_max_scroll(int sh) {
+    int vis = gs_visible_rows(sh);
+    int m = GS_FIELDS - vis;
+    return m > 0 ? m : 0;
+}
+
+int gs_scroll(GlassSettingsUI *ui, int sh, int delta) {
+    int before = (int)ui->scroll + 0;
+    int next = before + delta;
+    int mx = gs_max_scroll(sh);
+    if (next < 0) next = 0;
+    if (next > mx) next = mx;
+    ui->scroll = next;
+    return next != before;
+}
+
 int gs_hit(const GlassSettingsUI *ui, int sw, int sh, int mx, int my) {
     double x, y, w, h;
     gs_rect(sw, sh, &x, &y, &w, &h);
     if (mx < x || mx > x + w || my < y || my > y + h) return -1;
 
     int row = (int)((my - (y + GS_PAD_TOP)) / GS_ROW_H);
-    if (row < 0 || row >= GS_FIELDS) return -1;
+    /* The panel may be scrolled; the row under the pointer is a screen row,
+     * so the scroll offset has to be added before the field index is used.
+     * The painter applies the same offset, which is what keeps a click on the
+     * row that is visibly drawn. */
+    if (row < 0 || row >= gs_visible_rows(sh)) return -1;
+    int field = row + (int)ui->scroll;
+    if (field < 0 || field >= GS_FIELDS) return -1;
     /* The whole row is draggable, not just the handle: aiming at a 2 px track
      * is a worse experience than aiming at the row it belongs to. */
-    (void)ui;
-    return row;
+    return field;
 }
 
 int gs_drag(GlassSettingsUI *ui, int sw, int sh, int mx, int my) {

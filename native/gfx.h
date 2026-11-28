@@ -42,6 +42,30 @@ void cv_circle(Canvas *c, double cx, double cy, double r,
 void cv_gradient(Canvas *c, int x, int y, int w, int h,
                  uint32_t top, uint32_t bot);
 
+/* Rounded rect filled with a vertical *alpha* ramp of one colour. This is how
+ * a sheen is drawn: the shape is the tile, the light fades down it. Doing the
+ * fade with a handful of stacked bars (the first attempt) leaves visible band
+ * edges across the icon. */
+void cv_round_rect_ya(Canvas *c, double x, double y, double w, double h,
+                      double r, uint32_t rgb, double a_top, double a_bot);
+
+/* Outline of a rounded rect: a stroke, not a fill. A capsule is not a circle,
+ * so an annulus cannot draw its edge. */
+void cv_rrect_stroke(Canvas *c, double x, double y, double w, double h,
+                     double r, double thickness, uint32_t rgb, double alpha);
+
+/* Antialiased annulus. A ring drawn as a circle of dots every few degrees is
+ * not a ring: at icon size the gaps are wider than the dots, which turns the
+ * edge into a stipple. */
+void cv_ring(Canvas *c, double cx, double cy, double radius, double thickness,
+             uint32_t rgb, double alpha);
+
+/* Thick line segment with round caps, antialiased. Glyphs are strokes, so this
+ * is the primitive a glyph should be built from - not a chain of discs, and
+ * not the UI font scaled down to 9 px, which is unreadable. */
+void cv_seg(Canvas *c, double x0, double y0, double x1, double y1,
+            double width, uint32_t rgb, double alpha);
+
 /* Soft round shadow behind a rounded rect. */
 void cv_shadow(Canvas *c, double x, double y, double w, double h,
                double r, double spread, double alpha);

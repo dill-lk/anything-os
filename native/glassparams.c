@@ -15,8 +15,26 @@
 #include <sys/types.h>
 
 static GlassParams g_p;
+static int g_ready = 0;
 
-GlassParams *glass_params(void) { return &g_p; }
+/*
+ * The shipped look, available without touching the filesystem.
+ *
+ * This used to be reachable only through glass_params_reset(), which the
+ * desktop calls at startup. Anything else that asked for the material - a
+ * test, a tool, a renderer driven directly - got a zeroed struct instead:
+ * no blur passes, no noise, no refraction. That is not "the defaults", it is
+ * the absence of a material, and it silently made the CPU renderer produce a
+ * flat fill. Initialising on first access removes the ordering requirement
+ * entirely.
+ */
+GlassParams *glass_params(void) {
+    if (!g_ready) {
+        glass_params_reset();
+        g_ready = 1;
+    }
+    return &g_p;
+}
 
 /*
  * Shipped look.
@@ -42,21 +60,37 @@ void glass_params_reset(void) {
     g_p.glow_bias      = -0.040;
     g_p.glow_edge0     = 0.441;
     g_p.glow_edge1     = -0.474;
+
+    g_p.vibrancy       = G_VIBRANCY;
+    g_p.contrast       = G_CONTRAST;
+    g_p.inner_shadow   = G_INNER_SHADOW;
+    g_p.bevel_aniso    = G_BEVEL_ANISO;
 }
 
-#define CLAMPV(f, lo, hi) do { \
-    if (!(g_p.f) || (g_p.f) != (g_p.f)) g_p.f = (lo); \
-    if ((g_p.f) < (lo)) g_p.f = (lo); \
-    if ((g_p.f) > (hi)) g_p.f = (hi); \
-} while (0)
+void glass_params_clamp(GlassParams *that) {
+    /* Clamp the struct we were handed.
+     *
+     * This function used to take a pointer, discard it, and clamp the global
+     * instead. Tests and the Settings preview both build a candidate set and
+     * clamp it before committing; every one of those calls silently clamped
+     * something the caller had not asked about and left the candidate
+     * unclamped. The macro below is why the bug was invisible: it read `g_p`
+     * directly, so the parameter was never referenced and the compiler had
+     * nothing to complain about.
+     */
+    GlassParams *p = that;
+    if (!p) return;
 
-void glass_params_clamp(GlassParams *p) {
-    (void)p;
+#define CLAMPV(f, lo, hi) do { \
+    if (!(p->f) || (p->f) != (p->f)) p->f = (lo); \
+    if ((p->f) < (lo)) p->f = (lo); \
+    if ((p->f) > (hi)) p->f = (hi); \
+} while (0)
 
     /* Blur: at least one pass, and a downscale that cannot reach zero or the
      * working image would be zero pixels wide. */
-    if (g_p.blur_iters < 1)  g_p.blur_iters = 1;
-    if (g_p.blur_iters > 6)  g_p.blur_iters = 6;
+    if (p->blur_iters < 1)  p->blur_iters = 1;
+    if (p->blur_iters > 6)  p->blur_iters = 6;
     CLAMPV(blur_radius, 0.0, 120.0);
     CLAMPV(blur_downscale, 0.0625, 1.0);
     CLAMPV(noise, 0.0, 0.5);
@@ -73,16 +107,16 @@ void glass_params_clamp(GlassParams *p) {
     /* Refraction cannot be allowed to invert: at t=1 the factor must not go
      * below zero, because it multiplies a coordinate offset. */
     {
-        double f1 = 1.0 - g_p.lens_b *
-                    pow(g_p.lens_c * 2.718281828459045,
-                        -g_p.lens_d * 1.0 - g_p.lens_a);
+        double f1 = 1.0 - p->lens_b *
+                    pow(p->lens_c * 2.718281828459045,
+                        -p->lens_d * 1.0 - p->lens_a);
         if (f1 < 0.05) {
             /* Pull b back until f(1) is safe rather than silently clamping a
              * different parameter the user did not touch. */
-            double denom = pow(g_p.lens_c * 2.718281828459045,
-                               -g_p.lens_d - g_p.lens_a);
-            if (denom > 1e-9) g_p.lens_b = 0.95 / denom;
-            if (g_p.lens_b < 0.0) g_p.lens_b = 0.0;
+            double denom = pow(p->lens_c * 2.718281828459045,
+                               -p->lens_d - p->lens_a);
+            if (denom > 1e-9) p->lens_b = 0.95 / denom;
+            if (p->lens_b < 0.0) p->lens_b = 0.0;
         }
     }
 
@@ -90,6 +124,13 @@ void glass_params_clamp(GlassParams *p) {
     CLAMPV(glow_bias, -1.0, 1.0);
     CLAMPV(glow_edge0, -1.0, 1.5);
     CLAMPV(glow_edge1, -1.5, 1.0);
+
+    CLAMPV(vibrancy, 0.0, 1.0);
+    CLAMPV(contrast, 0.5, 2.0);
+    CLAMPV(inner_shadow, 0.0, 1.0);
+    CLAMPV(bevel_aniso, -1.0, 1.0);
+
+#undef CLAMPV
 }
 
 int glass_blur_scale(void) {
@@ -150,6 +191,10 @@ int glass_params_load(void) {
         else if (!strcmp(key, "glow_bias"))      t.glow_bias = val;
         else if (!strcmp(key, "glow_edge0"))     t.glow_edge0 = val;
         else if (!strcmp(key, "glow_edge1"))     t.glow_edge1 = val;
+        else if (!strcmp(key, "vibrancy"))       t.vibrancy = val;
+        else if (!strcmp(key, "contrast"))       t.contrast = val;
+        else if (!strcmp(key, "inner_shadow"))   t.inner_shadow = val;
+        else if (!strcmp(key, "bevel_aniso"))    t.bevel_aniso = val;
     }
     fclose(f);
 
@@ -202,6 +247,10 @@ int glass_params_save(void) {
     fprintf(f, "glow_bias=%.4f\n",      g_p.glow_bias);
     fprintf(f, "glow_edge0=%.4f\n",     g_p.glow_edge0);
     fprintf(f, "glow_edge1=%.4f\n",     g_p.glow_edge1);
+    fprintf(f, "vibrancy=%.4f\n",       g_p.vibrancy);
+    fprintf(f, "contrast=%.4f\n",       g_p.contrast);
+    fprintf(f, "inner_shadow=%.4f\n",   g_p.inner_shadow);
+    fprintf(f, "bevel_aniso=%.4f\n",    g_p.bevel_aniso);
     fclose(f);
     return 1;
 }

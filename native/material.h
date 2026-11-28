@@ -39,6 +39,44 @@ M(G_K_BEVEL)      = 12.0;   /* curved edge width, pixels                   */
 /* Frosting: the backdrop is blurred at quarter resolution, then sampled. */
 M(G_K_FROST)      = 22.0;   /* blur radius in canvas pixels                */
 
+/* ------------------------------------------------------ vibrancy lift ----
+ * Apple's material is not only a lens: it is a *vibrant* lens. Behind a
+ * system surface the wallpaper is pushed brighter and higher in contrast so
+ * text stays legible over it, while the colour still bleeds through. A pure
+ * refraction keeps the backdrop's own luminance, which is why clear glass over
+ * a dark wallpaper reads as a grey rectangle rather than as a lit surface.
+ *
+ * VIBRANCY is the fraction applied at the centre of the body, fading out over
+ * the bevel so the rim stays governed by the optics rather than by this lift.
+ * CONTRAST pulls the sample away from mid-grey before the lift, which keeps a
+ * bright wallpaper from washing the surface out to flat white.
+ */
+M(G_VIBRANCY)     = 0.34;
+M(G_CONTRAST)     = 1.10;
+
+/* ------------------------------------------------------ inner shadow -----
+ * The dark hairline just inside the top edge of a real glass slab. It exists
+ * because the slab is thick: light that has travelled through the body is
+ * absorbed before it reaches the far inner face of the bevel. Without it the
+ * top edge reads as a bright outline rather than as material thickness.
+ *
+ * Applied on the side *away* from the key light, and scaled by how deep into
+ * the bevel the pixel is, so it never touches the flat centre.
+ */
+M(G_INNER_SHADOW) = 0.16;
+
+/* ----------------------------------------------------- anisotropic rim ----
+ * Real machined glass does not have a circular bevel: the edge is polished on
+ * a wheel, which tilts the surface more steeply along one axis than the other.
+ * That asymmetry is what gives Apple's material its characteristic wide, soft
+ * bend along the long edges and its tighter, brighter corners.
+ *
+ * The bevel profile is therefore evaluated on an axis-weighted distance: the
+ * normalising factor below makes a horizontal edge bend over a wider span than
+ * a vertical one. 1.0 would be perfectly circular (the old behaviour).
+ */
+M(G_BEVEL_ANISO)  = 0.55;
+
 /* Lighting. The key light sits up and to the left, which is what makes the
  * bevel highlight read as directional rather than as an even outline. */
 M(G_LIGHT_X)      = -0.40;

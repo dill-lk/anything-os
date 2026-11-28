@@ -127,7 +127,14 @@ int main(void) {
                  * if one is missing here a slider silently does nothing on
                  * the GPU path, which looks like a UI bug and is not. */
                 "uLensPower", "uLensA", "uLensB", "uLensC", "uLensD",
-                "uNoise", "uGlowWeight", "uGlowBias", "uGlowEdge0", "uGlowEdge1"
+                "uNoise", "uGlowWeight", "uGlowBias", "uGlowEdge0", "uGlowEdge1",
+                /* Vibrancy and body shading: the sliders that make the
+                 * material read as a lit system surface rather than as a
+                 * clear lens. Missing any of these means the GPU path would
+                 * ignore the setting while the CPU path obeyed it, so the two
+                 * backends would disagree - the bug this whole file exists to
+                 * prevent. */
+                "uVibrancy", "uContrast", "uInnerShadow", "uBevelAniso"
             };
             for (unsigned i = 0; i < sizeof names / sizeof names[0]; i++) {
                 if (glGetUniformLocation(p, names[i]) < 0) {

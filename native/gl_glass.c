@@ -92,6 +92,7 @@ static struct {
     GLint uAlpha, uTintAlpha, uTint, uAbsorb;
     GLint uLensPower, uLensA, uLensB, uLensC, uLensD, uNoise;
     GLint uGlowWeight, uGlowBias, uGlowEdge0, uGlowEdge1;
+    GLint uVibrancy, uContrast, uInnerShadow, uBevelAniso;
 
     GlStats stats;
 } gl;
@@ -420,6 +421,10 @@ static int create_programs(void) {
     gl.uGlowBias    = glGetUniformLocation(gl.prog, "uGlowBias");
     gl.uGlowEdge0   = glGetUniformLocation(gl.prog, "uGlowEdge0");
     gl.uGlowEdge1   = glGetUniformLocation(gl.prog, "uGlowEdge1");
+    gl.uVibrancy    = glGetUniformLocation(gl.prog, "uVibrancy");
+    gl.uContrast    = glGetUniformLocation(gl.prog, "uContrast");
+    gl.uInnerShadow = glGetUniformLocation(gl.prog, "uInnerShadow");
+    gl.uBevelAniso  = glGetUniformLocation(gl.prog, "uBevelAniso");
     return 1;
 }
 
@@ -683,6 +688,10 @@ int gl_glass_draw(Canvas *c, const GlLens *lenses, int n,
         glUniform1f(gl.uGlowBias,   (float)gp->glow_bias);
         glUniform1f(gl.uGlowEdge0,  (float)gp->glow_edge0);
         glUniform1f(gl.uGlowEdge1,  (float)gp->glow_edge1);
+        glUniform1f(gl.uVibrancy,    (float)gp->vibrancy);
+        glUniform1f(gl.uContrast,    (float)gp->contrast);
+        glUniform1f(gl.uInnerShadow, (float)gp->inner_shadow);
+        glUniform1f(gl.uBevelAniso,  (float)gp->bevel_aniso);
     }
 
     draw_quad();

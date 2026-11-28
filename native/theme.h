@@ -10,9 +10,10 @@
 
 /* --- shell metrics ----------------------------------------------------- */
 #define MENUBAR_H   26
-#define DOCK_H      76
-#define DOCK_ICON   44
-#define DOCK_GAP    12
+#define DOCK_H      84
+#define DOCK_ICON   54
+#define DOCK_GAP    14
+#define DOCK_PAD    18
 #define TITLEBAR_H  32
 #define MAX_WIN     8
 

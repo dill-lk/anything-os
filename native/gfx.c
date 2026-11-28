@@ -58,7 +58,13 @@ static double rrect_sdf(double px, double py, double cx, double cy,
     double qx = fabs(px - cx) - (hw - r);
     double qy = fabs(py - cy) - (hh - r);
     double ax = qx > 0 ? qx : 0, ay = qy > 0 ? qy : 0;
-    return sqrt(ax * ax + ay * ay) + (qx > qy ? qx : qy) - r;
+    /* Only the outside term contributes when the point is beyond an edge; the
+     * inside term must be clamped to zero. Without that clamp the two terms
+     * add on the interior as well, which shifts the zero contour inward by r/2
+     * and draws every rounded rect too small. */
+    double inside = (qx > qy ? qx : qy);
+    if (inside > 0) inside = 0;
+    return sqrt(ax * ax + ay * ay) + inside - r;
 }
 
 void cv_round_rect(Canvas *c, double x, double y, double w, double h,
@@ -129,6 +135,114 @@ void cv_gradient(Canvas *c, int x, int y, int w, int h,
     }
 }
 
+void cv_round_rect_ya(Canvas *c, double x, double y, double w, double h,
+                      double r, uint32_t rgb, double a_top, double a_bot) {
+    if (w <= 0 || h <= 0) return;
+    if (r > w / 2) r = w / 2;
+    if (r > h / 2) r = h / 2;
+    double cx = x + w / 2, cy = y + h / 2, hw = w / 2, hh = h / 2;
+    int x0 = (int)floor(x) - 1, x1 = (int)ceil(x + w) + 1;
+    int y0 = (int)floor(y) - 1, y1 = (int)ceil(y + h) + 1;
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > c->w) x1 = c->w;
+    if (y1 > c->h) y1 = c->h;
+    int py, px;
+    for (py = y0; py < y1; py++) {
+        double t = (py + 0.5 - y) / h;
+        if (t < 0) t = 0;
+        if (t > 1) t = 1;
+        double a = a_top + (a_bot - a_top) * t;
+        if (a <= 0.0005) continue;
+        for (px = x0; px < x1; px++) {
+            double d = rrect_sdf(px + 0.5, py + 0.5, cx, cy, hw, hh, r);
+            double cov = 0.5 - d;
+            if (cov <= 0) continue;
+            if (cov > 1) cov = 1;
+            cv_blend_px(c, px, py, rgb, cov * a);
+        }
+    }
+}
+
+void cv_rrect_stroke(Canvas *c, double x, double y, double w, double h,
+                     double r, double thickness, uint32_t rgb, double alpha) {
+    if (w <= 0 || h <= 0) return;
+    if (r > w / 2) r = w / 2;
+    if (r > h / 2) r = h / 2;
+    double cx = x + w / 2, cy = y + h / 2;
+    /* Inset by half the stroke so the outline sits *inside* the given rect,
+     * which is what a rim on a surface means. */
+    double hw = w / 2 - thickness * 0.5, hh = h / 2 - thickness * 0.5;
+    double rr = r - thickness * 0.5;
+    if (rr < 0) rr = 0;
+    int py, px;
+    int x0 = (int)floor(x) - 1, x1 = (int)ceil(x + w) + 1;
+    int y0 = (int)floor(y) - 1, y1 = (int)ceil(y + h) + 1;
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > c->w) x1 = c->w;
+    if (y1 > c->h) y1 = c->h;
+    for (py = y0; py < y1; py++)
+        for (px = x0; px < x1; px++) {
+            double d = fabs(rrect_sdf(px + 0.5, py + 0.5, cx, cy, hw, hh, rr));
+            double cov = 0.5 - (d - thickness * 0.5);
+            if (cov <= 0) continue;
+            if (cov > 1) cov = 1;
+            cv_blend_px(c, px, py, rgb, cov * alpha);
+        }
+}
+
+void cv_ring(Canvas *c, double cx, double cy, double radius, double thickness,
+             uint32_t rgb, double alpha) {
+    double outer = radius + thickness * 0.5;
+    int x0 = (int)floor(cx - outer) - 1, x1 = (int)ceil(cx + outer) + 1;
+    int y0 = (int)floor(cy - outer) - 1, y1 = (int)ceil(cy + outer) + 1;
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > c->w) x1 = c->w;
+    if (y1 > c->h) y1 = c->h;
+    int py, px;
+    for (py = y0; py < y1; py++)
+        for (px = x0; px < x1; px++) {
+            double dx = px + 0.5 - cx, dy = py + 0.5 - cy;
+            double d = fabs(sqrt(dx * dx + dy * dy) - radius) - thickness * 0.5;
+            double cov = 0.5 - d;
+            if (cov <= 0) continue;
+            if (cov > 1) cov = 1;
+            cv_blend_px(c, px, py, rgb, cov * alpha);
+        }
+}
+
+void cv_seg(Canvas *c, double x0, double y0, double x1, double y1,
+            double width, uint32_t rgb, double alpha) {
+    double hw = width * 0.5;
+    double ax = x0 < x1 ? x0 : x1, bx = x0 < x1 ? x1 : x0;
+    double ay = y0 < y1 ? y0 : y1, by = y0 < y1 ? y1 : y0;
+    int px0 = (int)floor(ax - hw) - 1, px1 = (int)ceil(bx + hw) + 1;
+    int py0 = (int)floor(ay - hw) - 1, py1 = (int)ceil(by + hw) + 1;
+    if (px0 < 0) px0 = 0;
+    if (py0 < 0) py0 = 0;
+    if (px1 > c->w) px1 = c->w;
+    if (py1 > c->h) py1 = c->h;
+
+    double vx = x1 - x0, vy = y1 - y0;
+    double len2 = vx * vx + vy * vy;
+    int py, px;
+    for (py = py0; py < py1; py++)
+        for (px = px0; px < px1; px++) {
+            double qx = px + 0.5 - x0, qy = py + 0.5 - y0;
+            double t = len2 > 1e-9 ? (qx * vx + qy * vy) / len2 : 0;
+            if (t < 0) t = 0;
+            if (t > 1) t = 1;
+            double ex = qx - vx * t, ey = qy - vy * t;
+            double d = sqrt(ex * ex + ey * ey) - hw;
+            double cov = 0.5 - d;
+            if (cov <= 0) continue;
+            if (cov > 1) cov = 1;
+            cv_blend_px(c, px, py, rgb, cov * alpha);
+        }
+}
+
 void cv_shadow(Canvas *c, double x, double y, double w, double h,
                double r, double spread, double alpha) {
     /* Layered soft edges: cheap, and close enough to a gaussian falloff. */
@@ -191,7 +305,9 @@ double cv_clip_alpha(int px, int py) {
     double qx = fabs(px_ - cx) - hw2;
     double qy = fabs(py_ - cy) - hh2;
     double ax = qx > 0 ? qx : 0, ay = qy > 0 ? qy : 0;
-    double d = sqrt(ax * ax + ay * ay) + (qx > qy ? qx : qy) - r;
+    double inside = (qx > qy ? qx : qy);
+    if (inside > 0) inside = 0;
+    double d = sqrt(ax * ax + ay * ay) + inside - r;
     double cov = 0.5 - d;
     if (cov <= 0) return 0.0;
     if (cov > 1) return 1.0;

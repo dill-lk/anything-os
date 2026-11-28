@@ -275,6 +275,7 @@ void spotlight_rect(int sw, int sh, double *x, double *y,
 
 static const char *spot_items[] = {
     "Files", "Terminal", "Notes", "Settings", "About This System",
+    "System Monitor", "Calculator",
     "Control Centre", "Lock Screen",
 };
 #define NSPOT ((int)(sizeof(spot_items) / sizeof(spot_items[0])))
@@ -506,16 +507,28 @@ void gs_draw(Canvas *c, const GlassSettingsUI *ui, int sw, int sh) {
       (int)(x + w - 24 - bw), (int)y + 23, C_DIM, 0.85);
     cv_hline(c, x + 22, y + 46, w - 44, C_BLACK, 0.12);
 
-    int i;
-    for (i = 0; i < GS_FIELDS; i++) {
-        double ry = y + GS_PAD_TOP + i * GS_ROW_H;
+    int first = (int)ui->scroll;
+    int vis = gs_visible_rows(sh);
+    int last = first + vis;
+    if (last > GS_FIELDS) last = GS_FIELDS;
 
-        /* Section headings sit between the two groups of controls. */
+    /* The rows are clipped to the sheet body: a scrolled row must not paint
+     * over the header or the rounded bottom edge. */
+    cv_push_clip(c, x + 2, y + 50, w - 4, h - 52, 18);
+
+    int i;
+    for (i = first; i < last; i++) {
+        double ry = y + GS_PAD_TOP + (i - first) * GS_ROW_H;
+
+        /* Section headings sit between the groups of controls. */
         if (i == 0)
             t(c, f_ui_small, "Blur & Noise", (int)x + 24, (int)ry - 6,
               C_DIM, 0.90);
         if (i == GS_GLOW_WEIGHT)
             t(c, f_ui_small, "Glow", (int)x + 24, (int)ry - 6,
+              C_DIM, 0.90);
+        if (i == GS_VIBRANCY)
+            t(c, f_ui_small, "Vibrancy & Body", (int)x + 24, (int)ry - 6,
               C_DIM, 0.90);
 
         if (ui->hover == i || ui->dragging == i)
@@ -546,5 +559,21 @@ void gs_draw(Canvas *c, const GlassSettingsUI *ui, int sw, int sh) {
         else                    snprintf(buf, sizeof buf, "%.3f", v);
         t(c, f_ui_small, buf, (int)(x + w - 24 - gfx_text_width(f_ui_small, buf)),
           (int)ry + 9, C_DIM, 0.95);
+    }
+    cv_pop_clip(c);
+
+    /* A scroll indicator, only when there is something to scroll. It is drawn
+     * as the position of the visible window over the whole list, so it reports
+     * both where you are and how much is left. */
+    {
+        int maxs = GS_FIELDS - vis;
+        if (maxs > 0) {
+            double track_y = y + 52;
+            double track_h = h - 70;
+            double th = track_h * ((double)vis / GS_FIELDS);
+            if (th < 24) th = 24;
+            double ty = track_y + (track_h - th) * ((double)ui->scroll / maxs);
+            cv_round_rect(c, x + w - 8, ty, 3, th, 1.5, C_BLACK, 0.22);
+        }
     }
 }

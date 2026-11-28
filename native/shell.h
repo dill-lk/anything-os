@@ -124,11 +124,16 @@ enum {
 #define GS_GLOW_BIAS   10
 #define GS_GLOW_EDGE0  11
 #define GS_GLOW_EDGE1  12
-#define GS_FIELDS      13
+#define GS_VIBRANCY    13
+#define GS_CONTRAST    14
+#define GS_INNER_SHADOW 15
+#define GS_BEVEL_ANISO 16
+#define GS_FIELDS      17
 
 /* Row metrics, shared by the painter and the hit-test. */
 #define GS_ROW_H       38
 #define GS_PAD_TOP     54
+#define GS_PAD_BOTTOM  18
 #define GS_SLIDER_X    176.0
 #define GS_SLIDER_INSET_R 58.0
 
@@ -140,8 +145,16 @@ typedef struct {
 
 void gs_init(GlassSettingsUI *ui);
 void gs_rect(int sw, int sh, double *x, double *y, double *w, double *h);
-/* Which field the pointer is over, or -1. */
+/* Which field the pointer is over, or -1. Accounts for the current scroll. */
 int  gs_hit(const GlassSettingsUI *ui, int sw, int sh, int mx, int my);
+
+/* How many rows fit in the sheet at this screen size. The panel grows with
+ * the display, so a tall screen shows every control and a short one scrolls
+ * instead of hiding rows behind the footer. */
+int  gs_visible_rows(int sh);
+/* Scroll by `delta` rows, clamped so the last row can always be reached and
+ * the first row can always come back. Returns 1 if the offset changed. */
+int  gs_scroll(GlassSettingsUI *ui, int sh, int delta);
 /* Apply a pointer position to a field. Returns 1 if a value changed. */
 int  gs_drag(GlassSettingsUI *ui, int sw, int sh, int mx, int my);
 void gs_draw(Canvas *c, const GlassSettingsUI *ui, int sw, int sh);

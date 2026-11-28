@@ -10,6 +10,6 @@ cd "$(dirname "$0")/.."
 mkdir -p build/tests test-results
 gcc -O2 -Wall -Wextra -Wno-unused-parameter \
     -o build/tests/test-optics \
-    tests/test-optics.c native/optics.c native/gfx.c \
+    tests/test-optics.c native/optics.c native/gfx.c native/glassparams.c \
     $(pkg-config --cflags --libs xft x11 fontconfig freetype2) -lz -lm
 ./build/tests/test-optics

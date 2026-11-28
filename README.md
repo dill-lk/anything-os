@@ -104,19 +104,28 @@ DISPLAY=:99 ./build/native/anything-desktop --renderer cpu --screenshot out.png
 ./scripts/test-install.sh                       # installer state machine and erase gate
 ./scripts/test-optics.sh                        # the glass maths
 ./scripts/check-shader.sh                       # the GLSL compiles and the uniforms match the CPU code
+./scripts/check-frames.py                       # the rendered frames in artifacts/ are what the README says
 ```
 
 `run-test.sh NAME SOURCE...` builds one suite and writes a JUnit report to
 `test-results/NAME.xml`, so a pass is a file rather than a green line someone
 remembers.
 
-The renderers are compared by pixel against each other, not by eye. Three bugs
-are recorded in the history because they were subtle and expensive: the GPU path
-read a radius from the height slot, `glUniform4f` wrote only array element 0, and
-the rounded-rect distance field added its inside term without clamping it — which
+The renderers are compared by pixel against each other, not by eye. Four bugs are
+recorded in the history because they were subtle and expensive. The GPU path read
+a radius from the height slot. `glUniform4f` wrote only array element 0. The
+rounded-rect distance field added its inside term without clamping it, which
 silently drew **every** rounded rect in the system about half a corner radius too
-small, so a 54 px dock tile rendered as 42 px. `test-geometry.c` exists because
-of that last one: no test had ever asked the renderer what size shape it drew.
+small — a 54 px dock tile rendered as 42 px. And `glass_params()` returned a
+zeroed struct unless someone had loaded the parameters first, so a caller that
+did not got no blur, no noise and no refraction at all: not a default, the
+absence of a material.
+
+`test-geometry.c` exists because of the SDF bug — no test had ever asked the
+renderer what size shape it drew. `scripts/check-frames.py` exists because of the
+other three: it reads the PNGs in `artifacts/` and asserts what the README claims
+about them, so a dock tile that vanishes into the slab fails a test instead of
+shipping.
 
 ## Layout
 
@@ -133,7 +142,7 @@ docs/            architecture and the v1 snapshot
 
 Working and tested: the desktop, both renderers, the shell surfaces (Control
 Centre, Spotlight, notifications), the seven apps, live glass parameters, and the
-installer's state machine and confirmation gate. 165 checks pass across four
+installer's state machine and confirmation gate. 254 checks pass across seven
 suites.
 
 Not yet proven, and not claimed:
